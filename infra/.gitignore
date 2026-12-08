@@ -1,0 +1,12 @@
+# Terraform
+.terraform/
+.terraform.lock.hcl.bak
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+
+# Local configuration containing account-specific or sensitive values
+terraform.tfvars
+*.auto.tfvars

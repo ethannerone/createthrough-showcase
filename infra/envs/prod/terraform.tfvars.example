@@ -1,0 +1,14 @@
+# Every variable this environment needs now has a committed default in
+# variables.tf, so a VCS-driven HCP Terraform workspace needs no Terraform
+# variables set at all — only the AWS credentials as environment variables.
+#
+# This file exists for local overrides (a scratch environment, a different
+# domain). It is gitignored and is not uploaded with the configuration.
+#
+# name              = "createthrough-staging"
+# domain_name       = "staging.createthrough.com"
+
+# Fill in after creating the products in the Stripe dashboard. These are not
+# secrets, but they differ per Stripe account, so they are left empty.
+stripe_premium_price_id = ""
+stripe_team_price_id    = ""

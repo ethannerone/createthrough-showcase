@@ -1,0 +1,17 @@
+node_modules
+.next
+out
+.git
+.github
+e2e
+playwright.config.ts
+test-results
+playwright-report
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
+.DS_Store
+README.md
+AGENTS.md
+CLAUDE.md

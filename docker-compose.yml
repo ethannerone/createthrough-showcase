@@ -1,0 +1,67 @@
+# Local production-shaped stack: Postgres + Redis + API + Celery worker + Celery beat.
+# Copy backend/.env.example to backend/.env and fill values before running.
+#   docker compose up --build
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: createthrough
+      POSTGRES_PASSWORD: createthrough
+      POSTGRES_DB: createthrough
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U createthrough"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: ./backend
+    env_file: ./backend/.env
+    environment:
+      DATABASE_URL: postgresql://createthrough:createthrough@db:5432/createthrough
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: ./backend
+    command: ["celery", "-A", "celery_app", "worker", "--loglevel=info"]
+    env_file: ./backend/.env
+    environment:
+      DATABASE_URL: postgresql://createthrough:createthrough@db:5432/createthrough
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      - api
+      - redis
+
+  beat:
+    build: ./backend
+    command: ["celery", "-A", "celery_app", "beat", "--loglevel=info"]
+    env_file: ./backend/.env
+    environment:
+      DATABASE_URL: postgresql://createthrough:createthrough@db:5432/createthrough
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      - redis
+
+volumes:
+  pgdata:

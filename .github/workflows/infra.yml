@@ -1,0 +1,35 @@
+name: Infra
+
+on:
+  push:
+    branches: [main]
+    paths: ["infra/**", ".github/workflows/infra.yml"]
+  pull_request:
+    paths: ["infra/**", ".github/workflows/infra.yml"]
+
+# HCP Terraform runs plan and apply for the root module on its own (speculative
+# plans on PRs, applies on merge). This workflow covers what HCP does not:
+# formatting, and validation of the child modules in isolation.
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          cli_config_credentials_token: ""
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive infra
+
+      - name: Validate child modules
+        run: |
+          status=0
+          for module in infra/modules/*/; do
+            echo "== $module"
+            terraform -chdir="$module" init -backend=false -input=false || status=1
+            terraform -chdir="$module" validate || status=1
+          done
+          exit $status

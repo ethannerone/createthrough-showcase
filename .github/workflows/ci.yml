@@ -1,0 +1,272 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["infra/**", "docs/**", "**/*.md"]
+  pull_request:
+    paths-ignore: ["infra/**", "docs/**", "**/*.md"]
+  # Redeploy without a code change — after updating secrets, or to retry a
+  # failed deploy. A push with no changed files cannot trigger a workflow that
+  # uses a paths filter, so an empty commit is not a substitute for this.
+  workflow_dispatch:
+
+# Never let two deploys race to update the same services.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  AWS_REGION: us-east-1
+  PROJECT: createthrough-prod
+  PUBLIC_API_URL: https://api.createthrough.com
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tests
+        env:
+          TESTING: "1"
+        run: pytest -q
+
+  frontend-lint:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npx tsc --noEmit
+      - run: npm run build
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:8000
+
+  # On pull requests, prove both images still build. Nothing is pushed.
+  image-build:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    needs: [backend-tests, frontend-lint]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t createthrough-api:ci ./backend
+      - run: |
+          docker build -t createthrough-web:ci \
+            --build-arg NEXT_PUBLIC_API_URL=http://localhost:8000 \
+            ./frontend
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    needs: [backend-tests, frontend-lint]
+    permissions:
+      id-token: write   # required for the OIDC assume-role
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # A role ARN is an identifier, not a credential — the trust policy is what
+      # provides the security. Keeping it in a repository *variable* rather than
+      # a secret means it appears in the log, so a mismatch is visible instead of
+      # being invisible in a write-only secret. Falls back to the secret.
+      - name: Show OIDC identity being presented
+        env:
+          ROLE_ARN: ${{ vars.AWS_ROLE_ARN || secrets.AWS_ROLE_ARN }}
+        run: |
+          echo "repository : ${{ github.repository }}"
+          echo "ref        : ${{ github.ref }}"
+          echo "event      : ${{ github.event_name }}"
+          echo "sub claim  : repo:${{ github.repository }}:ref:${{ github.ref }}"
+          echo "            (the trust policy must match this exactly)"
+          if [ -n "${{ vars.AWS_ROLE_ARN }}" ]; then
+            echo "role arn   : $ROLE_ARN   (from variable)"
+          elif [ -n "$ROLE_ARN" ]; then
+            echo "role arn   : set from secret — value hidden, length ${#ROLE_ARN}"
+          else
+            echo "::error::Neither vars.AWS_ROLE_ARN nor secrets.AWS_ROLE_ARN is set"
+            exit 1
+          fi
+
+      # Decode the OIDC token GitHub actually mints and print its claims. The
+      # token itself is a credential and is never logged — only sub, aud and iss,
+      # which is precisely what the role's trust policy is matched against.
+      - name: Inspect the OIDC token claims
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken('sts.amazonaws.com')
+            const claims = JSON.parse(
+              Buffer.from(token.split('.')[1], 'base64').toString()
+            )
+            core.info('sub : ' + claims.sub)
+            core.info('aud : ' + claims.aud)
+            core.info('iss : ' + claims.iss)
+            core.info('repo: ' + claims.repository)
+
+      - name: Assume the deploy role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN || secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push images
+        id: images
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_SHA::12}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          API_IMAGE="$REGISTRY/$PROJECT-api:$TAG"
+          WEB_IMAGE="$REGISTRY/$PROJECT-web:$TAG"
+          echo "api_image=$API_IMAGE" >> "$GITHUB_OUTPUT"
+          echo "web_image=$WEB_IMAGE" >> "$GITHUB_OUTPUT"
+
+          docker build -t "$API_IMAGE" ./backend
+          # NEXT_PUBLIC_* is baked at build time, so the real API host must be
+          # passed here rather than supplied as a runtime environment variable.
+          docker build -t "$WEB_IMAGE" \
+            --build-arg NEXT_PUBLIC_API_URL="$PUBLIC_API_URL" \
+            ./frontend
+
+          docker push "$API_IMAGE"
+          docker push "$WEB_IMAGE"
+
+      - name: Register task definition revisions
+        id: taskdefs
+        env:
+          API_IMAGE: ${{ steps.images.outputs.api_image }}
+          WEB_IMAGE: ${{ steps.images.outputs.web_image }}
+        run: |
+          set -euo pipefail
+
+          # Terraform owns the task definitions; the services ignore changes to
+          # them so CI can roll forward. Here we take the current revision,
+          # swap only the image, and register a new one.
+          register() {
+            local family="$1" image="$2"
+            aws ecs describe-task-definition --task-definition "$family" \
+              --query taskDefinition --output json \
+            | jq --arg IMAGE "$image" '
+                .containerDefinitions[0].image = $IMAGE
+                | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                      .compatibilities, .registeredAt, .registeredBy)
+              ' > "/tmp/$family.json"
+            aws ecs register-task-definition \
+              --cli-input-json "file:///tmp/$family.json" \
+              --query 'taskDefinition.taskDefinitionArn' --output text
+          }
+
+          # api, worker, beat and migrate all run the backend image.
+          for svc in api worker beat migrate; do
+            arn=$(register "$PROJECT-$svc" "$API_IMAGE")
+            echo "${svc}_td=$arn" >> "$GITHUB_OUTPUT"
+            echo "registered $svc -> $arn"
+          done
+
+          arn=$(register "$PROJECT-web" "$WEB_IMAGE")
+          echo "web_td=$arn" >> "$GITHUB_OUTPUT"
+          echo "registered web -> $arn"
+
+      - name: Run database migrations
+        env:
+          MIGRATE_TD: ${{ steps.taskdefs.outputs.migrate_td }}
+        run: |
+          set -euo pipefail
+
+          # Read the network configuration off the running API service rather
+          # than duplicating subnet and security group IDs as repository
+          # variables, so the two can never drift apart.
+          NETWORK=$(aws ecs describe-services \
+            --cluster "$PROJECT" --services "$PROJECT-api" \
+            --query 'services[0].networkConfiguration' --output json)
+
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "$PROJECT" \
+            --task-definition "$MIGRATE_TD" \
+            --launch-type FARGATE \
+            --network-configuration "$NETWORK" \
+            --started-by "gha-${GITHUB_SHA::12}" \
+            --query 'tasks[0].taskArn' --output text)
+          echo "migration task: $TASK_ARN"
+
+          aws ecs wait tasks-stopped --cluster "$PROJECT" --tasks "$TASK_ARN"
+
+          EXIT_CODE=$(aws ecs describe-tasks --cluster "$PROJECT" --tasks "$TASK_ARN" \
+            --query 'tasks[0].containers[0].exitCode' --output text)
+          REASON=$(aws ecs describe-tasks --cluster "$PROJECT" --tasks "$TASK_ARN" \
+            --query 'tasks[0].stoppedReason' --output text)
+
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "::error::Migration failed (exit $EXIT_CODE): $REASON"
+            echo "--- migration logs ---"
+            STREAM="ecs/$PROJECT-migrate/${TASK_ARN##*/}"
+            aws logs get-log-events \
+              --log-group-name "/ecs/$PROJECT-migrate" \
+              --log-stream-name "$STREAM" \
+              --query 'events[].message' --output text || true
+            # Deliberately abort before touching the services: deploying code
+            # against an un-migrated schema is worse than not deploying.
+            exit 1
+          fi
+          echo "migrations applied"
+
+      - name: Deploy services
+        env:
+          API_TD: ${{ steps.taskdefs.outputs.api_td }}
+          WEB_TD: ${{ steps.taskdefs.outputs.web_td }}
+          WORKER_TD: ${{ steps.taskdefs.outputs.worker_td }}
+          BEAT_TD: ${{ steps.taskdefs.outputs.beat_td }}
+        run: |
+          set -euo pipefail
+          declare -A TD=( [api]="$API_TD" [web]="$WEB_TD" [worker]="$WORKER_TD" [beat]="$BEAT_TD" )
+
+          for svc in "${!TD[@]}"; do
+            aws ecs update-service \
+              --cluster "$PROJECT" \
+              --service "$PROJECT-$svc" \
+              --task-definition "${TD[$svc]}" \
+              --query 'service.serviceName' --output text
+          done
+
+          echo "waiting for services to stabilise…"
+          aws ecs wait services-stable --cluster "$PROJECT" \
+            --services "$PROJECT-api" "$PROJECT-web" "$PROJECT-worker" "$PROJECT-beat"
+          echo "deployed ${{ steps.images.outputs.tag }}"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Deploy"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Tag | \`${{ steps.images.outputs.tag }}\` |"
+            echo "| Result | ${{ job.status }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
